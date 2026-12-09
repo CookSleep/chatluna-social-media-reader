@@ -242,11 +242,12 @@ export class CacheService {
         if (!payload) return null
 
         const ext = guessExt(url, payload.contentType)
+        const mimeType = normalizeMediaMimeType(payload.contentType, ext)
         const file = await this.ctx.chatluna_storage.createTempFile(
             payload.buffer,
             `${base}${ext}`,
             this.ttlHours(),
-            payload.contentType || undefined
+            mimeType || undefined
         )
 
         return {
@@ -281,6 +282,7 @@ export class CacheService {
                         }
                     })
                     probed = Number(head.headers.get('content-length') || 0)
+                    await head.body?.cancel().catch(() => {})
                 } catch {
                     probed = 0
                 }
@@ -299,6 +301,7 @@ export class CacheService {
                         const contentRange = probe.headers.get('content-range') || ''
                         const total = contentRange.split('/').pop() || ''
                         probed = Number(total || 0)
+                        await probe.body?.cancel().catch(() => {})
                     } catch {
                         probed = 0
                     }
@@ -322,10 +325,25 @@ export class CacheService {
                 }
             })
 
-            if (!res.ok) return null
+            if (!res.ok) {
+                const host = getHost(url)
+                await res.body?.cancel()
+                this.ctx.logger(name).warn(
+                    `媒体下载失败(${tag})：HTTP ${res.status}${host ? ` (${host})` : ''}`
+                )
+                this.debug('媒体下载响应异常', {
+                    tag,
+                    host,
+                    status: res.status,
+                    costMs: Date.now() - start,
+                    url
+                })
+                return null
+            }
 
             const len = Number(res.headers.get('content-length') || 0)
             if (len > maxRaw) {
+                await res.body?.cancel()
                 this.debug('媒体下载已跳过（响应头大小超限）', {
                     url,
                     len,
@@ -354,13 +372,7 @@ export class CacheService {
                 contentType: res.headers.get('content-type') || ''
             }
         } catch (err) {
-            const host = (() => {
-                try {
-                    return new URL(url).host
-                } catch {
-                    return ''
-                }
-            })()
+            const host = getHost(url)
             this.ctx.logger(name).warn(
                 `媒体下载失败(${tag})：${err instanceof Error ? err.message : String(err)}`
             )
@@ -586,6 +598,44 @@ function guessExt(url: string, ct: string) {
     if (ct.includes('audio/mp4')) return '.m4a'
     if (ct.includes('audio/mpeg')) return '.mp3'
     return '.bin'
+}
+
+function normalizeMediaMimeType(contentType: string, ext: string) {
+    const normalized = contentType.split(';')[0].trim().toLowerCase()
+    if (normalized && normalized !== 'application/octet-stream' && normalized !== 'binary/octet-stream') {
+        return normalized
+    }
+    switch (ext.toLowerCase()) {
+        case '.jpg':
+        case '.jpeg':
+            return 'image/jpeg'
+        case '.png':
+            return 'image/png'
+        case '.webp':
+            return 'image/webp'
+        case '.gif':
+            return 'image/gif'
+        case '.avif':
+            return 'image/avif'
+        case '.mp4':
+            return 'video/mp4'
+        case '.m4a':
+            return 'audio/mp4'
+        case '.mp3':
+            return 'audio/mpeg'
+        case '.wav':
+            return 'audio/wav'
+        default:
+            return normalized
+    }
+}
+
+function getHost(url: string) {
+    try {
+        return new URL(url).host
+    } catch {
+        return ''
+    }
 }
 
 function isXhsWebImage(url: string) {

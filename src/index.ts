@@ -417,8 +417,9 @@ async function formatOutput(
                 .filter((item): item is NonNullable<ReturnType<typeof normalizeComment>> => item !== null)
             : []
 
-        if (mergedVideo) {
-            output.video = mergedVideo
+        const directVideo = !mergedVideo && primaryVideo && !primaryAudio ? primaryVideo : ''
+        if (mergedVideo || directVideo) {
+            output.video = mergedVideo || directVideo
         } else if (primaryVideo || primaryAudio) {
             output.videoResources = {
                 ...(primaryVideo ? { video: primaryVideo } : {}),
@@ -452,13 +453,14 @@ async function formatOutput(
     if (cover) {
         noteTargets.push('`cover`')
     }
-    if (mergedVideo || (data.result.platform === 'xiaohongshu' && primaryVideo)) {
+    if (typeof output.video === 'string' && output.video) {
         noteTargets.push('`video`')
     }
-    if (!mergedVideo && primaryVideo) {
+    const videoResources = output.videoResources as { video?: string; audio?: string } | undefined
+    if (videoResources?.video) {
         noteTargets.push('`videoResources.video`')
     }
-    if (!mergedVideo && primaryAudio) {
+    if (videoResources?.audio) {
         noteTargets.push('`videoResources.audio`')
     }
     if (data.result.platform === 'xiaohongshu' && images.length && !primaryVideo) {

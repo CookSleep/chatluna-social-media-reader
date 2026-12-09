@@ -27,9 +27,14 @@ export async function parseBilibili(
         throw new Error('B 站视频信息不完整，缺少 bvid 或 cid。')
     }
 
-    const qn = (req.bilibiliVideoQuality || cfg.bilibili.videoQuality) === 720 ? 64 : 32
+    const requestedQuality = req.bilibiliVideoQuality || cfg.bilibili.videoQuality
     const aq = req.bilibiliAudioQuality || cfg.bilibili.audioQuality
     const audioId = aq === 192 ? 30280 : aq === 132 ? 30232 : 30216
+    const useMediaLimit = cfg.cache.enabled && (req.cacheMedia ?? cfg.cache.cacheMedia)
+    const maxMediaMB = req.maxMediaMB || cfg.cache.maxMediaMB
+    const maxRawBytes = useMediaLimit && maxMediaMB > 0
+        ? Math.floor((maxMediaMB * 1024 * 1024 * 3) / 4)
+        : 0
     const commentsPromise: Promise<BilibiliCommentResult> = cfg.bilibili.parseComments
         ? fetchHotComments(detail.aid, cfg.bilibili.commentsCount, cfg, debug)
             .catch((err) => {
@@ -50,12 +55,18 @@ export async function parseBilibili(
             debug?.('B 站标签解析失败，已忽略', message)
             return [] as BilibiliTagItem[]
         })
-    const playPromise = fetchPlayInfo(detail.bvid, detail.cid, qn, cfg, debug)
+    const streamPromise = resolveBilibiliPlayStreams(
+        detail.bvid,
+        detail.cid,
+        requestedQuality,
+        audioId,
+        maxRawBytes,
+        cfg,
+        debug
+    )
 
-    const [play, comments, tags] = await Promise.all([playPromise, commentsPromise, tagsPromise])
+    const [stream, comments, tags] = await Promise.all([streamPromise, commentsPromise, tagsPromise])
 
-    const video = pickVideo(play, qn)
-    const audio = pickAudio(play, audioId)
     const finalUrl =
         page > 1
             ? `https://www.bilibili.com/video/${detail.bvid}?p=${page}`
@@ -69,17 +80,18 @@ export async function parseBilibili(
         author: detail.owner,
         url: finalUrl,
         images: detail.cover ? [detail.cover] : [],
-        videos: video ? [video.url] : [],
-        audios: audio ? [audio] : [],
+        videos: stream.videoUrl ? [stream.videoUrl] : [],
+        audios: stream.audioUrl ? [stream.audioUrl] : [],
         extra: {
             bvid: detail.bvid,
             aid: detail.aid,
             cid: detail.cid,
             tags,
             durationSec: detail.durationSec,
-            videoQuality: qn === 64 ? 720 : 480,
+            videoQuality: stream.videoQuality,
             audioQuality: aq,
-            videoCodecId: video?.codecid ?? 0,
+            videoCodecId: stream.videoCodecId,
+            streamMode: stream.streamMode,
             page,
             engagement: {
                 view: detail.stats.view,
@@ -216,10 +228,102 @@ function extractPageNo(input: string) {
     return 0
 }
 
+interface BilibiliPlayStream {
+    videoUrl: string
+    audioUrl: string
+    videoQuality: 360 | 480 | 720
+    videoCodecId: number
+    streamMode: 'mp4' | 'dash'
+}
+
+async function resolveBilibiliPlayStreams(
+    bvid: string,
+    cid: string,
+    requestedQuality: 360 | 480 | 720,
+    audioId: number,
+    maxRawBytes: number,
+    cfg: Config,
+    debug?: (msg: string, extra?: unknown) => void
+): Promise<BilibiliPlayStream> {
+    const mp4Qn = requestedQuality === 720 ? 64 : 16
+    try {
+        const mp4Play = await fetchPlayInfo(bvid, cid, mp4Qn, 1, cfg, debug)
+        let mp4 = pickDirectMp4(mp4Play)
+        let oversizedMp4: ReturnType<typeof pickDirectMp4> = null
+        if (mp4 && mp4Qn === 64 && mp4.quality !== 16 && maxRawBytes > 0 && mp4.size > maxRawBytes) {
+            debug?.('B 站 720P 直出 MP4 超出体积上限，自动降级为 360P', {
+                bvid,
+                cid,
+                size: mp4.size,
+                maxRawBytes
+            })
+            oversizedMp4 = mp4
+            mp4 = null
+            try {
+                const lowerPlay = await fetchPlayInfo(bvid, cid, 16, 1, cfg, debug)
+                mp4 = pickDirectMp4(lowerPlay)
+            } catch {
+                debug?.('B 站降级 360P 直出 MP4 失败，尝试回退 DASH 流', { bvid, cid })
+            }
+        }
+        if (mp4) {
+            return {
+                videoUrl: mp4.url,
+                audioUrl: '',
+                videoQuality: mp4.quality === 64 ? 720 : mp4.quality === 32 ? 480 : 360,
+                videoCodecId: 7,
+                streamMode: 'mp4'
+            }
+        }
+        if (oversizedMp4) {
+            try {
+                const dashPlay = await fetchPlayInfo(bvid, cid, 16, 16, cfg, debug)
+                const video = pickVideo(dashPlay, 16)
+                const audio = pickAudio(dashPlay, audioId)
+                if (video?.url) {
+                    return {
+                        videoUrl: video.url,
+                        audioUrl: audio,
+                        videoQuality: 360,
+                        videoCodecId: video.codecid ?? 0,
+                        streamMode: 'dash'
+                    }
+                }
+            } catch {
+                debug?.('B 站超限回退 DASH 失败，保留原 720P 直出链接', { bvid, cid })
+            }
+            return {
+                videoUrl: oversizedMp4.url,
+                audioUrl: '',
+                videoQuality: oversizedMp4.quality === 64 ? 720 : oversizedMp4.quality === 32 ? 480 : 360,
+                videoCodecId: 7,
+                streamMode: 'mp4'
+            }
+        }
+        debug?.('B 站直出 MP4 不可用，回退 DASH 流', { bvid, cid, mp4Qn })
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        debug?.('B 站直出 MP4 获取失败，回退 DASH 流', { bvid, cid, mp4Qn, message })
+    }
+
+    const dashQn = requestedQuality === 720 ? 64 : requestedQuality === 360 ? 16 : 32
+    const dashPlay = await fetchPlayInfo(bvid, cid, dashQn, 16, cfg, debug)
+    const video = pickVideo(dashPlay, dashQn)
+    const audio = pickAudio(dashPlay, audioId)
+    return {
+        videoUrl: video?.url || '',
+        audioUrl: audio,
+        videoQuality: dashQn === 64 ? 720 : dashQn === 16 ? 360 : 480,
+        videoCodecId: video?.codecid ?? 0,
+        streamMode: 'dash'
+    }
+}
+
 async function fetchPlayInfo(
     bvid: string,
     cid: string,
     qn: number,
+    fnval: 1 | 16,
     cfg: Config,
     debug?: (msg: string, extra?: unknown) => void
 ) {
@@ -227,7 +331,7 @@ async function fetchPlayInfo(
         bvid,
         cid,
         qn: String(qn),
-        fnval: '16',
+        fnval: String(fnval),
         fnver: '0',
         fourk: '0'
     }
@@ -243,9 +347,9 @@ async function fetchPlayInfo(
         if (
             Number(payload.code) === 0
             && payload.data
-            && hasPlayableStreams(payload.data as Record<string, unknown>)
+            && hasPlayableStreams(payload.data as Record<string, unknown>, fnval)
         ) {
-            debug?.('B 站取流使用 WBI 接口成功', { bvid, cid, qn })
+            debug?.('B 站取流使用 WBI 接口成功', { bvid, cid, qn, fnval })
             return payload.data as Record<string, unknown>
         }
         if (Number(payload.code) === 0 && payload.data) {
@@ -253,11 +357,12 @@ async function fetchPlayInfo(
                 bvid,
                 cid,
                 qn,
+                fnval,
                 dataKeys: Object.keys(payload.data as Record<string, unknown>)
             })
         }
     } catch {
-        debug?.('B 站取流 WBI 接口失败，回退旧接口', { bvid, cid, qn })
+        debug?.('B 站取流 WBI 接口失败，回退旧接口', { bvid, cid, qn, fnval })
     }
 
     const url =
@@ -265,7 +370,7 @@ async function fetchPlayInfo(
         + `?bvid=${encodeURIComponent(bvid)}`
         + `&cid=${encodeURIComponent(cid)}`
         + `&qn=${qn}`
-        + '&fnval=16'
+        + `&fnval=${fnval}`
         + '&fnver=0'
         + '&fourk=0'
 
@@ -273,23 +378,81 @@ async function fetchPlayInfo(
     if (Number(payload.code) !== 0 || !payload.data) {
         throw new Error(`B 站播放信息获取失败：${payload.message || payload.code}`)
     }
-    debug?.('B 站取流回退旧接口成功', { bvid, cid, qn })
+    debug?.('B 站取流回退旧接口成功', { bvid, cid, qn, fnval })
     return payload.data as Record<string, unknown>
 }
 
-function hasPlayableStreams(data: Record<string, unknown>) {
+function isMp4Url(raw: string) {
+    try {
+        return new URL(raw).pathname.toLowerCase().endsWith('.mp4')
+    } catch {
+        return false
+    }
+}
+
+function isValidHttpUrl(raw: string) {
+    try {
+        const parsed = new URL(raw)
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+    } catch {
+        return false
+    }
+}
+
+function isPreferredDirectCdn(raw: string) {
+    try {
+        const parsed = new URL(raw)
+        return !parsed.port && !parsed.hostname.toLowerCase().includes('.mcdn.')
+    } catch {
+        return false
+    }
+}
+
+function pickDirectMp4(data: Record<string, unknown>) {
+    const durl = Array.isArray(data.durl)
+        ? (data.durl as unknown[])
+        : []
+    if (durl.length !== 1) return null
+
+    const rawEntry = durl[0]
+    if (!rawEntry || typeof rawEntry !== 'object') return null
+    const entry = rawEntry as Record<string, unknown>
+
+    const backup = Array.isArray(entry.backup_url)
+        ? entry.backup_url
+        : Array.isArray(entry.backupUrl)
+            ? entry.backupUrl
+            : []
+    const candidates = [entry.url, ...backup]
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => normalizeUrl(item.trim()))
+        .filter((item) => item && isValidHttpUrl(item))
+    const url = candidates.find(isPreferredDirectCdn) || candidates[0] || ''
+    if (!url) return null
+
+    const format = String(data.format || '').toLowerCase()
+    if (!format.includes('mp4') && !isMp4Url(url)) {
+        return null
+    }
+
+    const rawSize = Number(entry.size || 0)
+    return {
+        url,
+        size: Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0,
+        quality: Number(data.quality || 0)
+    }
+}
+
+function hasPlayableStreams(data: Record<string, unknown>, fnval: 1 | 16) {
+    if (fnval === 1) {
+        return pickDirectMp4(data) !== null
+    }
+
     const dash = data.dash as Record<string, unknown> | undefined
     const dashVideos = Array.isArray(dash?.video)
         ? (dash?.video as Record<string, unknown>[])
         : []
-    if (dashVideos.some((item) => normalizeUrl(String(item.baseUrl || item.base_url || '')))) {
-        return true
-    }
-
-    const durl = Array.isArray(data.durl)
-        ? (data.durl as Record<string, unknown>[])
-        : []
-    return durl.some((item) => normalizeUrl(String(item.url || '')))
+    return dashVideos.some((item) => normalizeUrl(String(item.baseUrl || item.base_url || '')))
 }
 
 function pickVideo(data: Record<string, unknown>, qn: number) {
@@ -332,6 +495,11 @@ function pickVideo(data: Record<string, unknown>, qn: number) {
     if (qn === 64) {
         const h720 = sorted.filter((item) => item.height <= 720)
         if (h720.length) return pickByCodecPriority(h720)
+    }
+
+    if (qn === 16) {
+        const h360 = sorted.filter((item) => item.height <= 360)
+        if (h360.length) return pickByCodecPriority(h360)
     }
 
     const h480 = sorted.filter((item) => item.height <= 480)

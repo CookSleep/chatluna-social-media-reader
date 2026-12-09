@@ -16,9 +16,10 @@ export declare function parseBilibili(inputUrl: string, cfg: Config, req: ParseR
         cid: string;
         tags: BilibiliTagItem[];
         durationSec: number;
-        videoQuality: number;
+        videoQuality: 360 | 480 | 720;
         audioQuality: 64 | 132 | 192;
         videoCodecId: number;
+        streamMode: "mp4" | "dash";
         page: number;
         engagement: {
             view: number;
