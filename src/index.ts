@@ -47,7 +47,7 @@ async function readPost(ctx: Context, cfg: ReadConfig, input: string) {
         for (const url of urls) {
             const item = cached.find(entry => entry.source === url)
             if (cfg.cache.enabled && cfg.cache.cacheMedia && ctx.get('chatluna_storage') && !item) continue
-            const mediaType = item?.mimeType || mediaTypeFromUrl(url)
+            const mediaType = item?.mimeType?.startsWith(kind + '/') ? item.mimeType : mediaTypeFromUrl(url)
             if (mediaType?.startsWith(kind + '/')) attach(item?.stored || url, mediaType)
         }
     }
@@ -216,8 +216,9 @@ async function formatOutput(
                 .filter((item): item is NonNullable<ReturnType<typeof normalizeComment>> => item !== null)
             : []
 
-        if (mergedVideo) {
-            output.video = mergedVideo
+        const directVideo = !mergedVideo && primaryVideo && !primaryAudio ? primaryVideo : ''
+        if (mergedVideo || directVideo) {
+            output.video = mergedVideo || directVideo
         } else if (primaryVideo || primaryAudio) {
             output.videoResources = {
                 ...(primaryVideo ? { video: primaryVideo } : {}),

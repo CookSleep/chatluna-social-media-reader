@@ -23,7 +23,7 @@ export interface Config {
     };
     bilibili: {
         enabled: boolean;
-        videoQuality: 480 | 720;
+        videoQuality: 360 | 480 | 720;
         audioQuality: 64 | 132 | 192;
         maxDescLength: number;
         mergeAudio: boolean;

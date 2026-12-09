@@ -25,7 +25,7 @@ export interface Config {
     }
     bilibili: {
         enabled: boolean
-        videoQuality: 480 | 720
+        videoQuality: 360 | 480 | 720
         audioQuality: 64 | 132 | 192
         maxDescLength: number
         mergeAudio: boolean
@@ -89,22 +89,23 @@ export const Config: Schema<Config> = Schema.intersect([
                 .max(20)
                 .description('B 站热评解析条数'),
             videoQuality: Schema.union([
-                Schema.const(480).description('480P（默认）'),
-                Schema.const(720).description('720P')
+                Schema.const(360).description('360P（默认）'),
+                Schema.const(480).description('480P（仅回退 DASH 时生效，直出 MP4 时回落 360P）'),
+                Schema.const(720).description('720P（直出 MP4 超体积上限时自动降为 360P）')
             ])
-                .default(480)
-                .description('视频清晰度（过大可能导致超出请求中内联文件的大小限制）') as Schema<Config['bilibili']['videoQuality']>,
+                .default(360)
+                .description('视频清晰度（默认优先直出单段 MP4；过大可能导致超出请求中内联文件的大小限制）') as Schema<Config['bilibili']['videoQuality']>,
             audioQuality: Schema.union([
                 Schema.const(64).description('64K（默认）'),
                 Schema.const(132).description('132K'),
                 Schema.const(192).description('192K')
             ])
                 .default(64)
-                .description('音频码率（过大可能导致超出请求中内联文件的大小限制）') as Schema<Config['bilibili']['audioQuality']>,
+                .description('音频码率（仅回退 DASH 音视频分离流时生效，过大可能导致超出请求中内联文件的大小限制）') as Schema<Config['bilibili']['audioQuality']>,
             maxDescLength: Schema.number().default(500).min(20).max(1000).description('简介最长字符数'),
             mergeAudio: Schema.boolean()
                 .default(true)
-                .description('缓存媒体时合并视频和音频（使用系统 ffmpeg）'),
+                .description('回退到 DASH 音视频分离流时合并视频和音频（使用系统 ffmpeg）'),
             describeCommentImages: Schema.boolean()
                 .default(true)
                 .description('为评论区图像生成文本描述')

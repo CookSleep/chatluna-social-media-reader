@@ -208,6 +208,7 @@ export class CacheService {
                         const item = await this.download(url, `${kind}-${current + 1}`)
                         if (item) out[current] = item
                     } catch (err) {
+                        this.cfg.signal?.throwIfAborted()
                         this.ctx.logger.warn(String(err))
                     }
                 }
@@ -231,16 +232,17 @@ export class CacheService {
             }
         }
         const ext = payload.contentType === 'audio/mpeg' ? '.mp3' : guessExt(url, payload.contentType)
+        const mimeType = normalizeMediaMimeType(payload.contentType, ext)
         const file = await this.ctx.chatluna_storage.createTempFile(
             payload.buffer,
             `${base}${ext}`,
-            { expireHours: this.ttlHours(), mimeType: payload.contentType || 'application/octet-stream' }
+            { expireHours: this.ttlHours(), mimeType: mimeType || 'application/octet-stream' }
         )
 
         return {
             source: url,
             stored: 'storage://' + file.id,
-            mimeType: payload.contentType.split(';')[0].trim().toLowerCase(),
+            mimeType,
             size: payload.buffer.length
         }
     }
@@ -261,7 +263,32 @@ export class CacheService {
                 headers: { referer: (isXhsMedia(url) ? 'https://www.xiaohongshu.com/' : 'https://www.bilibili.com/'),
                     'user-agent': this.cfg.xiaohongshu.userAgent }
             })
-            if (!res.ok) { await res.body?.cancel(); return null }
+            if (!res.ok) {
+                const host = getHost(url)
+                await res.body?.cancel()
+                this.ctx.logger.warn(
+                    `媒体下载失败(${tag})：HTTP ${res.status}${host ? ` (${host})` : ''}`
+                )
+                this.debug('媒体下载响应异常', {
+                    tag,
+                    host,
+                    status: res.status,
+                    costMs: Date.now() - start,
+                    url
+                })
+                return null
+            }
+
+            const len = Number(res.headers.get('content-length') || 0)
+            if (len > maxRaw) {
+                await res.body?.cancel()
+                this.debug('媒体下载已跳过（响应头大小超限）', {
+                    url,
+                    len,
+                    maxRaw
+                })
+                return null
+            }
 
             const buffer = await readLimited(res, maxRaw)
             this.debug('媒体下载成功并准备入库存储', {
@@ -274,13 +301,8 @@ export class CacheService {
                 contentType: res.headers.get('content-type') || ''
             }
         } catch (err) {
-            const host = (() => {
-                try {
-                    return new URL(url).host
-                } catch {
-                    return ''
-                }
-            })()
+            this.cfg.signal?.throwIfAborted()
+            const host = getHost(url)
             this.ctx.logger.warn(
                 `媒体下载失败(${tag})：${err instanceof Error ? err.message : String(err)}`
             )
@@ -322,6 +344,7 @@ export class CacheService {
             )
             return 'storage://' + temp.id
         } catch (err) {
+            this.cfg.signal?.throwIfAborted()
             this.ctx.logger.warn(
                 `媒体合并失败：${err instanceof Error ? err.message : String(err)}`
             )
@@ -406,6 +429,7 @@ export class CacheService {
             if ((await fs.stat(outFile)).size * 4 / 3 > this.cfg.cache.maxMediaMB * 1024 * 1024) return null
             return await fs.readFile(outFile)
         } catch {
+            this.cfg.signal?.throwIfAborted()
             this.debug('FFmpeg 合并失败')
             return null
         } finally {
@@ -524,6 +548,44 @@ function guessExt(url: string, ct: string) {
     if (ct.includes('audio/mp4')) return '.m4a'
     if (ct.includes('audio/mpeg')) return '.mp3'
     return '.bin'
+}
+
+function normalizeMediaMimeType(contentType: string, ext: string) {
+    const normalized = contentType.split(';')[0].trim().toLowerCase()
+    if (normalized && normalized !== 'application/octet-stream' && normalized !== 'binary/octet-stream') {
+        return normalized
+    }
+    switch (ext.toLowerCase()) {
+        case '.jpg':
+        case '.jpeg':
+            return 'image/jpeg'
+        case '.png':
+            return 'image/png'
+        case '.webp':
+            return 'image/webp'
+        case '.gif':
+            return 'image/gif'
+        case '.avif':
+            return 'image/avif'
+        case '.mp4':
+            return 'video/mp4'
+        case '.m4a':
+            return 'audio/mp4'
+        case '.mp3':
+            return 'audio/mpeg'
+        case '.wav':
+            return 'audio/wav'
+        default:
+            return normalized
+    }
+}
+
+function getHost(url: string) {
+    try {
+        return new URL(url).host
+    } catch {
+        return ''
+    }
 }
 
 function isXhsMedia(url: string) {

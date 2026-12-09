@@ -1,7 +1,7 @@
 export type SocialPlatform = 'xiaohongshu' | 'bilibili';
 export interface ParseRequest {
     url: string;
-    bilibiliVideoQuality?: 480 | 720;
+    bilibiliVideoQuality?: 360 | 480 | 720;
     bilibiliAudioQuality?: 64 | 132 | 192;
     bilibiliMergeAudio?: boolean;
     bilibiliParseComments?: boolean;
