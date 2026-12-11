@@ -34,6 +34,7 @@ declare module 'koishi' {
 }
 
 const TABLE = 'chatluna_social_media_cache'
+export const MIN_REUSE_TTL_MS = 60_000
 
 export class CacheService {
     private warnedStorageUnavailable = false
@@ -94,7 +95,9 @@ export class CacheService {
     async set(
         key: string,
         result: SocialParseResult,
-        mergeAudio: boolean
+        mergeAudio: boolean,
+        previous?: CachedResult | null,
+        extraKeys?: string[]
     ) {
         const cached = {
             images: [] as CachedMediaItem[],
@@ -103,23 +106,52 @@ export class CacheService {
             audios: [] as CachedMediaItem[],
             mergedVideo: ''
         }
+        let reusedPreviousMedia = false
+        let mediaComplete = true
 
         if (this.cfg.cache.cacheMedia && this.hasStorageService()) {
-            cached.images = await this.downloadMany(result.images, 'image')
-            cached.commentImages = await this.downloadMany(
-                extractBilibiliCommentImageUrls(result),
-                'comment-image'
+            const canReusePrevious = Boolean(
+                previous
+                && Number.isFinite(previous.expiresAt)
+                && previous.expiresAt - Date.now() > MIN_REUSE_TTL_MS
             )
+            const prevImages = canReusePrevious
+                ? new Map((previous?.cached.images || []).map((item) => [item.source, item]))
+                : undefined
+            const prevCommentImages = canReusePrevious
+                ? new Map((previous?.cached.commentImages || []).map((item) => [item.source, item]))
+                : undefined
+            const imageResult = await this.downloadMany(result.images, 'image', prevImages)
+            cached.images = imageResult.items
+            if (imageResult.reused) reusedPreviousMedia = true
+
+            const commentImageResult = await this.downloadMany(
+                extractBilibiliCommentImageUrls(result),
+                'comment-image',
+                prevCommentImages
+            )
+            cached.commentImages = commentImageResult.items
+            if (commentImageResult.reused) reusedPreviousMedia = true
+
             if (cached.commentImages.length) {
-                const descs = await describeCommentImages(
-                    this.ctx,
-                    this.cfg,
-                    extractBilibiliCommentImages(result)
+                const needDescribe = new Set(
+                    cached.commentImages
+                        .filter((item) => !item.description)
+                        .map((item) => item.source)
                 )
-                cached.commentImages = cached.commentImages.map((item) => ({
-                    ...item,
-                    description: descs.get(item.source) || ''
-                }))
+                if (needDescribe.size) {
+                    const targets = extractBilibiliCommentImages(result)
+                        .filter((item) => needDescribe.has(item.url))
+                    const descs = await describeCommentImages(
+                        this.ctx,
+                        this.cfg,
+                        targets
+                    )
+                    cached.commentImages = cached.commentImages.map((item) => ({
+                        ...item,
+                        description: item.description || descs.get(item.source) || ''
+                    }))
+                }
             }
 
             if (mergeAudio && result.platform === 'bilibili' && result.videos[0] && result.audios[0]) {
@@ -130,16 +162,17 @@ export class CacheService {
                 if (merged) {
                     cached.mergedVideo = merged
                 } else {
-                    cached.videos = await this.downloadMany(result.videos, 'video')
-                    cached.audios = await this.downloadMany(result.audios, 'audio')
+                    cached.videos = (await this.downloadMany(result.videos, 'video')).items
+                    cached.audios = (await this.downloadMany(result.audios, 'audio')).items
                 }
             } else {
-                cached.videos = await this.downloadMany(result.videos, 'video')
-                cached.audios = await this.downloadMany(result.audios, 'audio')
+                cached.videos = (await this.downloadMany(result.videos, 'video')).items
+                cached.audios = (await this.downloadMany(result.audios, 'audio')).items
             }
 
-            if (!this.isMediaCacheComplete(result, cached, mergeAudio)) {
-                throw new Error('媒体缓存不完整，已跳过写入缓存。')
+            mediaComplete = this.isMediaCacheComplete(result, cached, mergeAudio)
+            if (!mediaComplete) {
+                this.ctx.logger(name).warn('媒体缓存不完整，已跳过写入缓存。')
             }
         } else if (this.cfg.cache.cacheMedia && !this.warnedStorageUnavailable) {
             this.warnedStorageUnavailable = true
@@ -152,16 +185,32 @@ export class CacheService {
         }
 
         const now = Date.now()
+        const freshExpiresAt = now + this.cfg.cache.ttlSeconds * 1000
+        const expiresAt =
+            reusedPreviousMedia && previous && Number.isFinite(previous.expiresAt)
+                ? Math.min(freshExpiresAt, previous.expiresAt)
+                : freshExpiresAt
         const compact = compactResult(result)
         const record: CachedResult = {
             key,
             createdAt: now,
-            expiresAt: now + this.cfg.cache.ttlSeconds * 1000,
+            expiresAt,
             result: compact,
             cached
         }
 
-        await this.ctx.database.upsert(TABLE, [this.encode(record)], ['key'])
+        if (mediaComplete && expiresAt > Date.now()) {
+            const keys = Array.from(new Set([key, ...(extraKeys || [])].filter(Boolean)))
+            const rows = keys.map((k) => this.encode({ ...record, key: k }))
+            try {
+                await this.ctx.database.upsert(TABLE, rows, ['key'])
+            } catch (err) {
+                this.ctx.logger(name).warn(
+                    `缓存写入失败，保留本次已下载媒体：${err instanceof Error ? err.message : String(err)}`
+                )
+                this.debug('缓存写入失败详情', err)
+            }
+        }
         return record
     }
 
@@ -202,9 +251,14 @@ export class CacheService {
         }
     }
 
-    private async downloadMany(urls: string[], kind: string) {
+    private async downloadMany(
+        urls: string[],
+        kind: string,
+        reuse?: Map<string, CachedMediaItem>
+    ) {
         const out: Array<CachedMediaItem | null> = Array.from({ length: urls.length }, () => null)
         let index = 0
+        let reused = false
         const concurrency = Math.min(this.cfg.mediaDownloadConcurrency, urls.length)
 
         await Promise.all(
@@ -214,6 +268,12 @@ export class CacheService {
                     index += 1
 
                     const url = urls[current]
+                    const existing = reuse?.get(url)
+                    if (existing) {
+                        out[current] = existing
+                        reused = true
+                        continue
+                    }
                     if (
                         kind === 'image'
                         && isXhsWebImage(url)
@@ -232,7 +292,10 @@ export class CacheService {
             })
         )
 
-        return out.filter((item): item is CachedMediaItem => item !== null)
+        return {
+            items: out.filter((item): item is CachedMediaItem => item !== null),
+            reused
+        }
     }
 
     private async download(url: string, base: string) {

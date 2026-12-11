@@ -1,4 +1,5 @@
 import { Schema } from 'koishi'
+import { DEFAULT_VIDEO_CONFIRM_THRESHOLD_SECONDS, VideoConfirmMode } from './utils/video-confirm'
 
 export const DEFAULT_COMMENT_IMAGE_PROMPT = '你是一个AI图像描述引擎。请结合图片本身与附带的评论文字，对输入的评论区图片给出30-120字的内容描述。描述应以图片本身为主，只在评论文字确实有助于理解时再引用评论文字。你不应评判或提及时间（若存在）的真实性，你的任务仅仅是描述其本身。'
 
@@ -10,6 +11,8 @@ export interface Config {
         enabled: boolean
         name: string
         description: string
+        videoConfirmMode: VideoConfirmMode
+        videoConfirmThresholdSeconds?: number
     }
     cache: {
         enabled: boolean
@@ -47,13 +50,38 @@ export const Config: Schema<Config> = Schema.intersect([
         debug: Schema.boolean().default(false).description('输出调试日志')
     }).description('基础设置'),
     Schema.object({
-        tool: Schema.object({
-            enabled: Schema.boolean().default(true).description('注册 ChatLuna 工具'),
-            name: Schema.string().default('read_social_media').description('工具名称'),
-            description: Schema.string()
-                .default('读取哔哩哔哩或小红书链接，返回结构化信息与媒体资源链接')
-                .description('工具描述')
-        }).description('工具设置')
+        tool: Schema.intersect([
+            Schema.object({
+                enabled: Schema.boolean().default(true).description('注册 ChatLuna 工具'),
+                name: Schema.string().default('read_social_media').description('工具名称'),
+                description: Schema.string()
+                    .default('读取哔哩哔哩或小红书链接，返回结构化信息与媒体资源链接')
+                    .description('工具描述'),
+                videoConfirmMode: Schema.union([
+                    Schema.const('duration').description('超过时长阈值时需二次确认（默认）'),
+                    Schema.const('always').description('所有视频均需二次确认'),
+                    Schema.const('never').description('始终自动加载，不需要二次确认')
+                ])
+                    .default('duration')
+                    .description('视频二次确认策略（触发确认时仅先返回元信息与封面，待模型携带 `confirmVideo: true` 重新调用后再加载视频）') as Schema<VideoConfirmMode>
+            }).description('工具设置'),
+            Schema.union([
+                Schema.object({
+                    videoConfirmMode: Schema.const('always').required()
+                }),
+                Schema.object({
+                    videoConfirmMode: Schema.const('never').required()
+                }),
+                Schema.object({
+                    videoConfirmMode: Schema.const('duration'),
+                    videoConfirmThresholdSeconds: Schema.number()
+                        .min(1)
+                        .step(1)
+                        .default(DEFAULT_VIDEO_CONFIRM_THRESHOLD_SECONDS)
+                        .description('触发二次确认的视频时长阈值（秒，默认 600 即 10 分钟；超过该时长的视频需模型二次确认后加载）')
+                })
+            ])
+        ]) as Schema<Config['tool']>
     }),
     Schema.object({
         cache: Schema.object({
@@ -129,6 +157,7 @@ export const usage = `## chatluna-social-media-reader
 - 哔哩哔哩：支持 \`bilibili.com\`、\`b23.tv\` 等短链，输出标签与简介，可选解析热评与置顶评论，并为评论区图片生成描述。
 - 小红书：支持 \`xiaohongshu.com\`、\`xhslink.com\`，输出标题、作者、正文、图片与视频。
 - 分享卡片：消息中的 B 站、小红书分享卡片会被转成“标题 + 链接”的文字，供模型决定是否读取。
+- 长视频二次确认：默认超过 10 分钟的视频先返回元信息与封面，待模型携带 \`confirmVideo: true\` 确认后再加载视频（可在工具设置中调整策略与阈值）。
 
 ### 依赖
 - 必需：\`koishi-plugin-ffmpeg-path\` 提供的 \`ffmpeg\` 服务，以及 \`database\`、\`http\` 服务。
