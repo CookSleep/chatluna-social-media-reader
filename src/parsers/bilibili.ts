@@ -1,22 +1,21 @@
 import crypto from 'node:crypto'
 import type { ReadConfig as Config } from '../config.js'
 import { ParseRequest, SocialParseResult } from '../types.js'
-import { isMediaUrl, resolveRedirect } from '../utils/url.js'
-
-const BVID_RE = /BV[0-9a-zA-Z]{10}/i
-const AVID_RE = /(?:^|[^a-zA-Z0-9])av(\d+)/i
+import { extractBilibiliVideoId, isMediaUrl, resolveRedirect } from '../utils/url.js'
+import { needsVideoConfirmation } from '../utils/video-confirm.js'
 
 export async function parseBilibili(
     inputUrl: string,
     cfg: Config,
     req: ParseRequest,
-    debug?: (msg: string, extra?: unknown) => void
+    debug?: (msg: string, extra?: unknown) => void,
+    confirmVideo = false
 ) {
-    const directId = extractVideoId(inputUrl)
+    const directId = extractBilibiliVideoId(inputUrl)
     const resolved = directId
         ? inputUrl
-        : await resolveRedirect(inputUrl, cfg.timeoutSeconds * 1000, cfg.signal)
-    const videoId = directId || extractVideoId(resolved)
+        : await resolveRedirect(inputUrl, cfg.timeoutSeconds * 1000, cfg.signal, cfg.xiaohongshu.userAgent)
+    const videoId = directId || extractBilibiliVideoId(resolved)
     const page = extractPageNo(resolved) || extractPageNo(inputUrl) || 1
     if (!videoId) {
         throw new Error('无法提取 B 站视频 ID。')
@@ -55,24 +54,37 @@ export async function parseBilibili(
             debug?.('B 站标签解析失败，已忽略', message)
             return [] as BilibiliTagItem[]
         })
-    const streamPromise = resolveBilibiliPlayStreams(
-        detail.bvid,
-        detail.cid,
-        requestedQuality,
-        audioId,
-        maxRawBytes,
-        cfg,
-        debug
-    ).catch((): BilibiliPlayStream => {
-        cfg.signal?.throwIfAborted()
-        return {
+    const deferVideo = !confirmVideo && needsVideoConfirmation(
+        true,
+        detail.durationSec,
+        cfg.tool
+    )
+    const streamPromise: Promise<BilibiliPlayStream> = deferVideo
+        ? Promise.resolve({
             videoUrl: '',
             audioUrl: '',
             videoQuality: requestedQuality,
             videoCodecId: 0,
-            streamMode: 'mp4'
-        }
-    })
+            streamMode: 'mp4' as const
+        })
+        : resolveBilibiliPlayStreams(
+            detail.bvid,
+            detail.cid,
+            requestedQuality,
+            audioId,
+            maxRawBytes,
+            cfg,
+            debug
+        ).catch((): BilibiliPlayStream => {
+            cfg.signal?.throwIfAborted()
+            return {
+                videoUrl: '',
+                audioUrl: '',
+                videoQuality: requestedQuality,
+                videoCodecId: 0,
+                streamMode: 'mp4'
+            }
+        })
 
     const [stream, comments, tags] = await Promise.all([streamPromise, commentsPromise, tagsPromise])
 
@@ -97,6 +109,8 @@ export async function parseBilibili(
             cid: detail.cid,
             tags,
             durationSec: detail.durationSec,
+            hasVideo: true,
+            videoDeferred: deferVideo,
             videoQuality: stream.videoQuality,
             audioQuality: aq,
             videoCodecId: stream.videoCodecId,
@@ -548,44 +562,6 @@ async function requestJson(
     } finally {
         clearTimeout(timer)
     }
-}
-
-function extractVideoId(input: string) {
-    try {
-        const parsed = new URL(input)
-        const queryBvid = parsed.searchParams.get('bvid')
-        if (queryBvid && BVID_RE.test(queryBvid)) {
-            return { type: 'bv' as const, value: normalizeBvid(queryBvid) }
-        }
-        const queryAid = parsed.searchParams.get('aid')
-        if (queryAid && /^\d+$/.test(queryAid)) {
-            return { type: 'av' as const, value: queryAid }
-        }
-        const path = decodeURIComponent(parsed.pathname || '')
-        const pathBvid = path.match(/\/video\/(BV[0-9a-zA-Z]{10})/i)?.[1]
-        if (pathBvid) {
-            return { type: 'bv' as const, value: normalizeBvid(pathBvid) }
-        }
-        const pathAvid = path.match(/\/video\/av(\d+)/i)?.[1]
-        if (pathAvid) {
-            return { type: 'av' as const, value: pathAvid }
-        }
-    } catch {
-        // ignore
-    }
-
-    const bvid = input.match(BVID_RE)?.[0]
-    if (bvid) return { type: 'bv' as const, value: normalizeBvid(bvid) }
-    const avid = input.match(AVID_RE)?.[1]
-    if (avid) return { type: 'av' as const, value: avid }
-    return null
-}
-
-function normalizeBvid(value: string) {
-    const text = value.trim()
-    const exact = text.match(/^(?:bv|BV)([0-9a-zA-Z]{10})$/)
-    if (exact) return `BV${exact[1]}`
-    return text
 }
 
 function normalizeUrl(url: string) {

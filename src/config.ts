@@ -1,4 +1,5 @@
 import { modelAddressSchema, Schema } from '@chatluna/schema'
+import { DEFAULT_VIDEO_CONFIRM_THRESHOLD_SECONDS, type VideoConfirmMode } from './utils/video-confirm.js'
 
 export const DEFAULT_COMMENT_IMAGE_PROMPT = '你是一个AI图像描述引擎。请结合图片本身与附带的评论文字，对输入的评论区图片给出30-120字的内容描述。描述应以图片本身为主，只在评论文字确实有助于理解时再引用评论文字。你不应评判或提及时间（若存在）的真实性，你的任务仅仅是描述其本身。'
 
@@ -10,6 +11,8 @@ export interface Config {
         enabled: boolean
         name: string
         description: string
+        videoConfirmMode: VideoConfirmMode
+        videoConfirmThresholdSeconds?: number
     }
     cache: {
         enabled: boolean
@@ -47,13 +50,38 @@ export const Config: Schema<Config> = Schema.intersect([
         debug: Schema.boolean().default(false).description('输出调试日志')
     }).description('基础设置'),
     Schema.object({
-        tool: Schema.object({
-            enabled: Schema.boolean().default(true).description('注册 ChatLuna 工具'),
-            name: Schema.string().default('read_social_media').description('工具名称'),
-            description: Schema.string()
-                .default('读取哔哩哔哩或小红书链接，返回结构化信息与媒体资源链接')
-                .description('工具描述')
-        }).description('工具设置')
+        tool: Schema.intersect([
+            Schema.object({
+                enabled: Schema.boolean().default(true).description('注册 ChatLuna 工具'),
+                name: Schema.string().default('read_social_media').description('工具名称'),
+                description: Schema.string()
+                    .default('读取哔哩哔哩或小红书链接，返回结构化信息与媒体资源链接')
+                    .description('工具描述'),
+                videoConfirmMode: Schema.union([
+                    Schema.const('duration').description('超过时长阈值时需二次确认（默认）'),
+                    Schema.const('always').description('所有视频均需二次确认'),
+                    Schema.const('never').description('始终自动注入，不需要二次确认')
+                ])
+                    .default('duration')
+                    .description('视频二次确认策略（触发确认时仅先返回元信息与封面，待模型携带 `confirmVideo: true` 重新调用后再注入视频）') as Schema<VideoConfirmMode>
+            }),
+            Schema.union([
+                Schema.object({
+                    videoConfirmMode: Schema.const('always').required()
+                }),
+                Schema.object({
+                    videoConfirmMode: Schema.const('never').required()
+                }),
+                Schema.object({
+                    videoConfirmMode: Schema.const('duration'),
+                    videoConfirmThresholdSeconds: Schema.number()
+                        .min(1)
+                        .step(1)
+                        .default(DEFAULT_VIDEO_CONFIRM_THRESHOLD_SECONDS)
+                        .description('触发二次确认的视频时长阈值（秒，默认 600 即 10 分钟；超过该时长的视频需模型二次确认后注入上下文）')
+                })
+            ])
+        ]).description('工具设置') as Schema<Config['tool']>
     }),
     Schema.object({
         cache: Schema.object({

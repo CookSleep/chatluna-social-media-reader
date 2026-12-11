@@ -13,6 +13,7 @@ declare module '@cordisjs/plugin-database' {
         chatluna_social_media_cache: SocialMediaCacheRow;
     }
 }
+export declare const MIN_REUSE_TTL_MS = 60000;
 export declare class CacheService {
     private ctx;
     private cfg;
@@ -21,7 +22,7 @@ export declare class CacheService {
     init(): Promise<void>;
     createKey(req: ParseRequest): string;
     get(key: string): Promise<CachedResult | null>;
-    set(key: string, result: SocialParseResult, mergeAudio: boolean): Promise<CachedResult>;
+    set(key: string, result: SocialParseResult, mergeAudio: boolean, previous?: CachedResult | null, extraKeys?: string[]): Promise<CachedResult>;
     private cleanupExpired;
     private encode;
     private decode;

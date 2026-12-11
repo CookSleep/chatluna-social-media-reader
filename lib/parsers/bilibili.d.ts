@@ -1,6 +1,6 @@
 import type { ReadConfig as Config } from '../config.js';
 import { ParseRequest } from '../types.js';
-export declare function parseBilibili(inputUrl: string, cfg: Config, req: ParseRequest, debug?: (msg: string, extra?: unknown) => void): Promise<{
+export declare function parseBilibili(inputUrl: string, cfg: Config, req: ParseRequest, debug?: (msg: string, extra?: unknown) => void, confirmVideo?: boolean): Promise<{
     platform: "bilibili";
     title: string;
     content: string;
@@ -16,6 +16,8 @@ export declare function parseBilibili(inputUrl: string, cfg: Config, req: ParseR
         cid: string;
         tags: BilibiliTagItem[];
         durationSec: number;
+        hasVideo: boolean;
+        videoDeferred: boolean;
         videoQuality: 360 | 480 | 720;
         audioQuality: 64 | 132 | 192;
         videoCodecId: number;

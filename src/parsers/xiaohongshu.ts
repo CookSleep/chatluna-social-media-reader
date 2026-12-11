@@ -2,9 +2,10 @@ import { load } from 'js-yaml'
 
 import type { ReadConfig as Config } from '../config.js'
 import { SocialParseResult } from '../types.js'
-import { normalizeInputUrl, fetchPost, readLimited } from '../utils/url.js'
+import { normalizeInputUrl, fetchPost, readLimited, toCanonicalXiaohongshuUrl } from '../utils/url.js'
+import { needsVideoConfirmation } from '../utils/video-confirm.js'
 
-export async function parseXiaohongshu(inputUrl: string, cfg: Config) {
+export async function parseXiaohongshu(inputUrl: string, cfg: Config, confirmVideo = false) {
     const normalized = normalizeInputUrl(inputUrl)
     if (!normalized) {
         throw new Error('小红书链接无效。')
@@ -38,6 +39,13 @@ export async function parseXiaohongshu(inputUrl: string, cfg: Config) {
 
     const images = extractImages(note).slice(0, cfg.xiaohongshu.maxImages)
     const videos = extractVideos(note)
+    const hasVideo = videos.length > 0
+    const durationSec = hasVideo ? extractVideoDurationSec(note) : 0
+    const deferVideo = !confirmVideo && needsVideoConfirmation(
+        hasVideo,
+        durationSec,
+        cfg.tool
+    )
 
     return {
         platform: 'xiaohongshu',
@@ -45,10 +53,19 @@ export async function parseXiaohongshu(inputUrl: string, cfg: Config) {
         content,
         cover: images[0] || '',
         author,
-        url: finalUrl,
+        url: toCanonicalXiaohongshuUrl(finalUrl),
         images,
-        videos,
-        audios: []
+        videos: deferVideo ? [] : videos,
+        audios: [],
+        ...(hasVideo
+            ? {
+                extra: {
+                    hasVideo: true,
+                    videoDeferred: deferVideo,
+                    ...(durationSec > 0 ? { durationSec } : {})
+                }
+            }
+            : {})
     } satisfies SocialParseResult
 }
 
@@ -167,30 +184,38 @@ function extractVideos(note: unknown) {
     return master ? [formatUrl(master)] : []
 }
 
+function extractVideoDurationSec(note: unknown) {
+    const candidates = [
+        deepGet(note, ['video', 'capa', 'duration']),
+        deepGet(note, ['video', 'media', 'video', 'duration'])
+    ]
+    for (const raw of candidates) {
+        const value = Number(raw || 0)
+        if (Number.isFinite(value) && value > 0) {
+            return Math.round(value)
+        }
+    }
+
+    const h264 = deepGet(note, ['video', 'media', 'stream', 'h264'])
+    const h265 = deepGet(note, ['video', 'media', 'stream', 'h265'])
+    const list = [
+        ...(Array.isArray(h264) ? h264 : []),
+        ...(Array.isArray(h265) ? h265 : [])
+    ] as Record<string, unknown>[]
+    for (const item of list) {
+        const ms = Number(item?.duration || 0)
+        if (Number.isFinite(ms) && ms > 0) {
+            return Math.max(1, Math.round(ms / 1000))
+        }
+    }
+
+    return 0
+}
+
 function formatUrl(url: string) {
     return url.replace(/\\\//g, '/').replace(/&amp;/g, '&')
 }
 
 function dedupe(items: string[]) {
     return Array.from(new Set(items))
-}
-
-function toCanonicalXiaohongshuUrl(input: string) {
-    try {
-        const url = new URL(input)
-        const m = url.pathname.match(/\/(?:discovery\/item|explore)\/([0-9a-zA-Z]+)/)
-        if (!m?.[1]) {
-            return input
-        }
-
-        const token = url.searchParams.get('xsec_token') || ''
-        const canonical = new URL(`https://www.xiaohongshu.com/discovery/item/${m[1]}`)
-        if (token) {
-            canonical.searchParams.set('xsec_token', token)
-            canonical.searchParams.set('xsec_source', 'pc_user')
-        }
-        return canonical.toString()
-    } catch {
-        return input
-    }
 }
