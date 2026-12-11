@@ -1,7 +1,7 @@
 {
   "name": "chatluna-plugin-social-media-reader",
   "description": "通过工具按需读取哔哩哔哩视频与小红书笔记的正文、媒体和评论。",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "homepage": "https://github.com/CookSleep/chatluna-social-media-reader",
   "repository": {
     "type": "git",
